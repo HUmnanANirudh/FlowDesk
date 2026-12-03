@@ -4,7 +4,7 @@
 
 A multi-tenant approval workflow backend. Companies (tenants) manage **leave** and **expense** requests; employees submit, managers and admins approve or reject, and every status change is written to an **audit trail**. Notifications are handled by a separate service that the main service calls over **gRPC**.
 
-**Stack:** Java 21 · Spring Boot 3.4 · PostgreSQL · Spring Security (JWT) · Flyway · gRPC · Docker Compose
+**Stack:** Java 21 · Spring Boot 3.4 · PostgreSQL (local or Neon) · Spring Security (JWT) · Flyway · gRPC · Docker Compose
 
 ```
                         ┌──────────────────────── Docker Compose ─────────────────────────┐
@@ -28,6 +28,24 @@ docker compose up --build
 
 - API: <http://localhost:8080> · Swagger UI: <http://localhost:8080/swagger-ui.html>
 - Copy `.env.example` to `.env` to set your own `JWT_SECRET` / `POSTGRES_PASSWORD`.
+
+### Using Neon instead of the local Postgres container
+
+1. In the Neon console, create a project and copy the **direct** (non-pooled) connection details.
+2. Put them in `.env` (JDBC format, SSL required):
+
+   ```bash
+   DB_URL=jdbc:postgresql://ep-your-endpoint.region.aws.neon.tech/neondb?sslmode=require
+   DB_USER=neondb_owner
+   DB_PASSWORD=your-password
+   ```
+3. Start with the Neon override, which disables the local `postgres` service:
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.neon.yml up --build
+   ```
+
+Flyway creates the tables on first start. The same `DB_URL`/`DB_USER`/`DB_PASSWORD` variables work when running the jar directly.
 
 Try it (needs `jq`):
 
@@ -84,7 +102,6 @@ The notification service validates the request and "delivers" it by logging a st
 proto/                  gRPC contract (.proto) + generated stubs
 main-service/           REST API, JPA, Flyway migrations, security, workflow, audit, gRPC client
 notification-service/   gRPC server with the single SendNotification method
-scripts/e2e.sh          end-to-end test against a running stack
 docs/                   architecture notes + API walkthrough
 docker-compose.yml      postgres + notification-service + main-service
 ```
@@ -100,16 +117,8 @@ docker-compose.yml      postgres + notification-service + main-service
 | Unit | state machine, role rules | plain JUnit |
 | Integration (main) | auth, JWT forgery/expiry, RBAC, full workflow, audit rows, validation, **tenant isolation**, notification side-effects | `@SpringBootTest` + MockMvc on in-memory H2 (PostgreSQL mode) running the real Flyway migrations |
 | gRPC | client against a real server over TCP: success, service down, deadline exceeded; server over in-process and TCP channels | grpc-java |
-| **End-to-end** | the real HTTP API of the running stack, including proof that notifications arrived over gRPC | `scripts/e2e.sh` |
 
-Run the e2e test against the Compose stack:
-
-```bash
-docker compose up -d --build
-NOTIFICATION_LOG_CMD="docker compose logs notification-service" ./scripts/e2e.sh
-```
-
-CI (`.github/workflows/ci.yml`) runs `./mvnw verify` and then the Compose e2e on every push.
+CI (`.github/workflows/ci.yml`) runs `./mvnw verify` on every push.
 
 ### Running without Docker or Postgres
 

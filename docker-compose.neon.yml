@@ -1,0 +1,14 @@
+# Use a hosted Postgres (e.g. Neon) instead of the local container:
+#   docker compose -f docker-compose.yml -f docker-compose.neon.yml up --build
+# Requires DB_URL, DB_USER and DB_PASSWORD (see .env.example).
+services:
+  postgres:
+    profiles: ["local-db"]   # never started in this mode
+  main-service:
+    depends_on: !override
+      notification-service:
+        condition: service_started
+    environment:
+      DB_URL: ${DB_URL:?set DB_URL in .env (jdbc:postgresql://<host>/<db>?sslmode=require)}
+      DB_USER: ${DB_USER:?set DB_USER in .env}
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}

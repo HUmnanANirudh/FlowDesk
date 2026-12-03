@@ -29,7 +29,7 @@ tenants 1───* users 1───* approval_requests 1───* audit_logs
 3. Every repository method that returns tenant data takes the tenant id (`findByIdAndTenantId`, `findByTenantId…`); there is no unscoped lookup for tenant data.
 4. Cross-tenant ids return **404**, not 403, so existence isn't leaked. The same applies to an employee looking up a colleague's request.
 
-**Trade-off:** this is application-level isolation. A missed `tenantId` filter in new code would leak data. The next hardening step is Postgres row-level security (`SET app.tenant_id` per transaction) as defence in depth. `TenantIsolationTest` and the e2e script exist to catch regressions.
+**Trade-off:** this is application-level isolation. A missed `tenantId` filter in new code would leak data. The next hardening step is Postgres row-level security (`SET app.tenant_id` per transaction) as defence in depth. `TenantIsolationTest` exists to catch regressions.
 
 ## Approval workflow
 
@@ -67,7 +67,7 @@ Why this shape:
 - **Lazy channel:** the main service starts even if the notification service is down.
 - **Why a separate service / gRPC at all:** notifications scale and fail independently of approvals, and the `.proto` is a typed, versioned contract (package `flowdesk.notification.v1`) rather than an ad-hoc JSON call.
 
-Plain `grpc-java` is used instead of a Spring starter: the server is a ~40-line `SmartLifecycle` bean and the client a `ManagedChannel` bean — little magic, easy to explain. (gRPC server threads are daemons, so the lifecycle bean also starts one non-daemon thread to keep the JVM alive; the e2e test caught that.)
+Plain `grpc-java` is used instead of a Spring starter: the server is a ~40-line `SmartLifecycle` bean and the client a `ManagedChannel` bean — little magic, easy to explain. (gRPC server threads are daemons, so the lifecycle bean also starts one non-daemon thread to keep the JVM alive.)
 
 **Limitation:** delivery is best-effort. A durable version would write an *outbox* row in the approval transaction and have a relay retry the gRPC call.
 
@@ -81,8 +81,12 @@ Plain `grpc-java` is used instead of a Spring starter: the server is a ~40-line 
 
 ## Testing strategy
 
-See the README. The key design choice: integration tests run the **real Flyway migrations on H2 in PostgreSQL mode**, so they need no Docker and still catch schema/entity drift (`ddl-auto: validate`). The Compose-based e2e in CI covers what H2 can't: real PostgreSQL, container wiring and the cross-service gRPC hop.
+See the README. The key design choice: integration tests run the **real Flyway migrations on H2 in PostgreSQL mode**, so they need no Docker and still catch schema/entity drift (`ddl-auto: validate`). What H2 can't cover (real PostgreSQL, container wiring) is verified by running the Compose stack.
 
 ## Possible next steps
 
 Postgres RLS · outbox + retries for notifications · refresh tokens / revocation · request cancellation and multi-step approvals · Testcontainers for a Postgres-backed integration suite · metrics/tracing (the actuator is already on the classpath).
+
+## Database: local Postgres or Neon
+
+`main-service` only needs a JDBC URL (`DB_URL`, `DB_USER`, `DB_PASSWORD`), so it runs against the bundled Postgres container or a managed database such as [Neon](https://neon.tech). Flyway creates the schema on first start either way. Use Neon's **direct** (non-pooled) connection for the service: Flyway takes a session-level lock that PgBouncer's transaction pooling doesn't support.

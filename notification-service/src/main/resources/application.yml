@@ -1,0 +1,9 @@
+spring:
+  application:
+    name: notification-service
+  main:
+    web-application-type: none
+
+notification:
+  grpc:
+    port: ${GRPC_PORT:9090}

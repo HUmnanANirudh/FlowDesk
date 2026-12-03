@@ -2,73 +2,74 @@
 
 [![CI](https://github.com/HUmnanANirudh/FlowDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/HUmnanANirudh/FlowDesk/actions/workflows/ci.yml)
 
-A multi-tenant approval workflow backend. Companies (tenants) manage **leave** and **expense** requests; employees submit, managers and admins approve or reject, and every status change is written to an **audit trail**. Notifications are handled by a separate service that the main service calls over **gRPC**.
+FlowDesk is a backend for approval workflows. Companies (called tenants) handle **leave** and **expense** requests. Employees submit them. Managers and admins approve or reject them. The system records every status change in an **audit trail**. A separate service sends notifications. The main service calls it over **gRPC**.
 
-**Stack:** Java 21 · Spring Boot 3.4 · PostgreSQL · Spring Security (JWT) · Flyway · gRPC · Docker Compose
+**Stack:** Java 21, Spring Boot 3.4, PostgreSQL, Spring Security (JWT), Flyway, gRPC, Docker Compose.
 
 ```
- clients ──HTTP + JWT──► main-service ──JDBC──► PostgreSQL
-                              │
-                              └── gRPC SendNotification (after commit, async) ──► notification-service
+ clients --HTTP + JWT--> main-service --JDBC--> PostgreSQL
+                              |
+                              +-- gRPC SendNotification (outbox, retried) --> notification-service
 ```
-
-All three run together under Docker Compose.
 
 ## Quick start
 
-Requires Docker with the Compose plugin.
+You need Docker with the Compose plugin.
 
 ```bash
 docker compose up --build
 ```
 
-This starts PostgreSQL, the notification service and the main service. Flyway creates the schema on first start.
+This starts PostgreSQL, the notification service and the main service. Flyway creates the database tables on the first start.
 
-- API: <http://localhost:8080> · Swagger UI: <http://localhost:8080/swagger-ui.html> · health: `/actuator/health`
-- Optional: copy `.env.example` to `.env` to set your own `JWT_SECRET` / `POSTGRES_PASSWORD` (Compose reads it automatically).
+- API: <http://localhost:8080>
+- Swagger UI: <http://localhost:8080/swagger-ui.html>
+- Health check: `/actuator/health`
+- To set your own `JWT_SECRET` or `POSTGRES_PASSWORD`, copy `.env.example` to `.env`. Compose reads it.
 
-Try it (needs `jq`):
+Try it (you need `jq`):
 
 ```bash
-# 1. Create a tenant + its first admin
+# 1. Create a tenant and its first admin
 TOKEN=$(curl -s localhost:8080/api/auth/register-tenant -H 'Content-Type: application/json' -d '{
   "tenantName":"Acme","slug":"acme","adminEmail":"admin@acme.com",
   "adminFullName":"Ada Admin","password":"password123"}' | jq -r .accessToken)
 
-# 2. Submit a request. (You can't approve your own request — see docs/api.md for the
-#    full employee -> manager approval flow and the audit trail.)
+# 2. Submit a request. Nobody can approve their own request.
+#    docs/api.md shows the full employee-to-manager flow.
 curl -s localhost:8080/api/requests -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"type":"EXPENSE","title":"Conference ticket","amount":450.00}'
 ```
 
-A complete walkthrough with every endpoint is in **[docs/api.md](docs/api.md)**. Design decisions and trade-offs are in **[docs/architecture.md](docs/architecture.md)**.
+- [docs/api.md](docs/api.md) has a full walkthrough of every endpoint.
+- [docs/architecture.md](docs/architecture.md) explains the design and its trade-offs.
 
 ## Features
 
 | Area | What it does |
 |---|---|
-| **Multi-tenancy** | Every row carries a `tenant_id`. The tenant comes **only from the verified JWT** — never from the URL or body — and every query is filtered by it. Another tenant's data is "404 Not Found", even for that tenant's admin. |
-| **Auth** | `POST /api/auth/register-tenant` creates a tenant + admin; `POST /api/auth/login` (tenant slug + email + password) returns a short-lived (15 min) HS256 access JWT (`sub`, `tenant_id`, `role`, `email`, `tv` claims) and an opaque **refresh token**. `POST /api/auth/refresh` rotates it; `POST /api/auth/logout` signs the user out everywhere. Passwords are BCrypt-hashed. |
-| **Revocation** | Every request is checked against the live user row. Deactivating a user, logging out, or changing a role takes effect **on the very next request** — the role comes from the database, not the token. Refresh tokens are stored only as hashes, rotate on every use, and replaying a used one revokes the whole token family. |
-| **Brute-force protection** | 5 failed logins for one (tenant, e-mail) lock that login for 15 min (`429` + `Retry-After`); keyed by a hash so unknown accounts behave identically (no enumeration). `POST /api/auth/**` is also rate-limited per client IP (30/min). |
-| **Roles** | `EMPLOYEE` submits and sees only their own requests. `MANAGER` additionally sees all tenant requests and approves/rejects. `ADMIN` additionally manages users and reads the tenant-wide audit log. |
-| **Workflow** | `SUBMITTED → APPROVED \| REJECTED`. Terminal states can't change (409). You can't decide your own request (403). Rejecting requires a comment (400). Concurrent decisions are guarded by optimistic locking (409). |
-| **Audit trail** | One append-only `audit_logs` row per status change (including creation): who (`actorId`, `actorEmail`), from → to status, comment, timestamp. Written in the **same transaction** as the change, so they can't diverge. |
-| **Notifications** | Each status change writes a row to a **transactional outbox** in the same DB transaction, so it can't be lost if the process crashes after commit. A background relay delivers it to the notification service over gRPC (2 s deadline), retrying with exponential backoff (up to 10 attempts, then parked as `FAILED`). Delivery is at-least-once; every call carries an idempotency key and the notification service suppresses duplicates. An outage never fails or slows an approval. |
+| **Multi-tenancy** | Every row has a `tenant_id`. The tenant comes only from the verified JWT, never from the URL or body. Every query filters by it. Another tenant's data returns "404 Not Found", even for that tenant's admin. |
+| **Login** | `POST /api/auth/register-tenant` creates a tenant and its admin. `POST /api/auth/login` takes a tenant slug, an email and a password. It returns an access token and a refresh token. The access token is an HS256 JWT that lasts 15 minutes. It holds the claims `sub`, `tenant_id`, `role`, `email` and `tv`. `POST /api/auth/refresh` swaps a refresh token for a new pair. `POST /api/auth/logout` ends all of the user's sessions. Passwords use BCrypt. |
+| **Revocation** | Each request is checked against the user's row in the database. If an admin deactivates a user, changes a role, or the user logs out, it takes effect on the next request. The role comes from the database, not the token. The database stores refresh tokens only as hashes. Each refresh token works once. If someone reuses a spent token, the system revokes the whole session. |
+| **Brute-force protection** | Five failed logins for one tenant and email lock that login for 15 minutes (`429` with `Retry-After`). The lock uses a hash of the tenant and email, so unknown accounts behave the same as real ones. The API also limits `POST /api/auth/**` to 30 requests per minute for each client IP. |
+| **Roles** | An `EMPLOYEE` submits requests and sees only their own. A `MANAGER` also sees every request in the tenant and approves or rejects them. An `ADMIN` also manages users and reads the audit log of the whole tenant. |
+| **Workflow** | `SUBMITTED` becomes `APPROVED` or `REJECTED`. A decided request cannot change again (409). You cannot decide your own request (403). A rejection needs a comment (400). Optimistic locking stops two people from deciding the same request at once (409). |
+| **Audit trail** | Each status change, including creation, adds one row to the append-only `audit_logs` table. It records who made the change, the old and new status, the comment and the time. It uses the same transaction as the change, so the two always agree. |
+| **Notifications** | A status change writes a row to a transactional outbox in the same transaction. A crash after the commit cannot lose it. A background relay sends each row to the notification service over gRPC with a 2 second deadline. If a send fails, it retries with exponential backoff, up to 10 attempts. Then it marks the row `FAILED`. Delivery happens at least once. Each call carries an idempotency key, and the notification service ignores repeats. A notification failure never fails or slows an approval. |
 
-## Roles at a glance
+## Who can do what
 
 | Endpoint | Employee | Manager | Admin |
 |---|:-:|:-:|:-:|
-| `POST /api/requests` (submit) | ✅ | ✅ | ✅ |
+| `POST /api/requests` (submit) | yes | yes | yes |
 | `GET /api/requests`, `/{id}`, `/{id}/audit` | own only | whole tenant | whole tenant |
-| `POST /api/requests/{id}/approve` · `/reject` | ❌ | ✅ (not own) | ✅ (not own) |
-| `GET/POST/PATCH /api/users` (create, change role, deactivate) | ❌ | ❌ | ✅ |
-| `GET /api/audit-logs` | ❌ | ❌ | ✅ |
+| `POST /api/requests/{id}/approve` and `/reject` | no | yes (not own) | yes (not own) |
+| `GET`, `POST`, `PATCH /api/users` (create, change role, deactivate) | no | no | yes |
+| `GET /api/audit-logs` | no | no | yes |
 
 ## The gRPC contract
 
-[`proto/src/main/proto/notification.proto`](proto/src/main/proto/notification.proto) — one RPC, shared by both services as the `flowdesk-proto` Maven module (stubs are generated at build time):
+[`proto/src/main/proto/notification.proto`](proto/src/main/proto/notification.proto) defines one call. Both services share it through the `flowdesk-proto` Maven module. Maven generates the stubs at build time.
 
 ```proto
 service NotificationService {
@@ -76,79 +77,79 @@ service NotificationService {
 }
 ```
 
-The notification service validates the request and "delivers" it by logging a structured line (`NOTIFICATION id=… tenant=… request=… to=… subject=…`); replacing `deliver()` with an e-mail/SMS provider is a one-method change.
+The notification service checks the request and logs one line: `NOTIFICATION id=... tenant=... request=... to=... subject=...`. To send real email or SMS, change the `deliver()` method.
 
 ## Project layout
 
 ```
-proto/                  gRPC contract (.proto) + generated stubs
+proto/                  gRPC contract (.proto) and generated stubs
 main-service/           REST API, JPA, Flyway migrations, security, workflow, audit, gRPC client
 notification-service/   gRPC server with the single SendNotification method
-docs/                   architecture notes + API walkthrough
-docker-compose.yml      postgres + notification-service + main-service
+docs/                   architecture notes and API walkthrough
+docker-compose.yml      postgres, notification-service and main-service
 ```
 
 ## Testing
 
 ```bash
-./mvnw verify            # all unit + integration tests (needs only a JDK 21; no Docker)
+./mvnw verify    # runs all tests; needs only JDK 21, no Docker
 ```
 
-| Layer | Tests | How |
+| Layer | What it covers | How |
 |---|---|---|
-| Unit | state machine, role rules | plain JUnit |
-| Integration (main) | auth, JWT forgery/expiry, RBAC, full workflow, audit rows, validation, **tenant isolation**, **outbox** (durability, retries with one idempotency key, dead-letter, atomicity), **token lifecycle** (rotation, reuse detection, instant role change / deactivation / logout), **login lockout and rate limiting** | `@SpringBootTest` + MockMvc on in-memory H2 (PostgreSQL mode) running the real Flyway migrations |
-| gRPC | client against a real server over TCP: success, service down, deadline exceeded; server over in-process and TCP channels | grpc-java |
+| Unit | The status rules and role rules | Plain JUnit |
+| Integration (main service) | Login, forged and expired JWTs, roles, the full workflow, audit rows, input checks, **tenant isolation**, the **outbox** (durability, retries with one idempotency key, dead letters, atomicity), **tokens** (rotation, reuse detection, instant role change, deactivation and logout), **login lockout and rate limits** | `@SpringBootTest` and MockMvc on in-memory H2 (PostgreSQL mode) with the real Flyway migrations |
+| gRPC | The client against a real server over TCP (success, service down, deadline exceeded). The server over in-process and TCP channels. | grpc-java |
 
 CI (`.github/workflows/ci.yml`) runs `./mvnw verify` on every push.
 
-### Running without Docker
+### Run without Docker
 
-You need a JDK 21 and either a PostgreSQL instance or nothing at all (in-memory H2).
+You need JDK 21. You can use your own PostgreSQL or the in-memory H2 database.
 
 ```bash
 ./mvnw -q package -DskipTests
 
-# terminal 1 — notification service (gRPC on :9090)
+# Terminal 1: notification service (gRPC on port 9090)
 java -jar notification-service/target/notification-service-*.jar
 
-# terminal 2 — main service on :8080, in-memory H2 (data is lost on exit)
+# Terminal 2: main service on port 8080 with in-memory H2 (data is lost on exit)
 java -jar main-service/target/main-service-*.jar --spring.profiles.active=h2
 
-# ... or against your own PostgreSQL (defaults: localhost:5432, db/user/password "flowdesk")
+# Or use your own PostgreSQL (defaults: localhost:5432, database, user and password "flowdesk")
 DB_URL=jdbc:postgresql://localhost:5432/flowdesk DB_USER=flowdesk DB_PASSWORD=flowdesk \
   java -jar main-service/target/main-service-*.jar
 ```
 
-### What has been verified
+### What was checked
 
-- `./mvnw verify` — all unit/integration tests pass (67), on in-memory H2 (PostgreSQL mode) with the real Flyway migrations.
-- The full flow with both services running as separate processes: tenant registration, users, login, RBAC, submit → approve, 409 on a second decision, audit rows, cross-tenant 404s, and both notifications arriving at the notification service over gRPC.
-- With the two services as real processes: a request submitted while the notification service was **down** was delivered after it came up (outbox + retry); refresh-token replay → 401; a deactivated user's existing token → 401; the sixth login after five failures → 429 with `Retry-After`.
-- The Flyway migration and Hibernate schema validation were also confirmed once against a real PostgreSQL 18 server.
-- The Docker images and Compose file are validated with `docker compose config`, but the containers themselves have not been built or run by the author — report any problem with `docker compose up --build`.
+- All 67 unit and integration tests pass. They run on in-memory H2 (PostgreSQL mode) with the real Flyway migrations.
+- Both services ran as separate processes. The full flow worked: tenant registration, users, login, roles, submit and approve, a 409 on a second decision, audit rows, 404s across tenants, and both notifications reaching the notification service over gRPC.
+- With both services running, a request submitted while the notification service was **down** arrived after the service came back (outbox and retry). Replaying a refresh token gave 401. A deactivated user's old token gave 401. The sixth login after five failures gave 429 with `Retry-After`.
+- Flyway and the Hibernate schema check also passed once on a real PostgreSQL 18 server.
+- `docker compose config` accepts the Docker images and the Compose file. Nobody has built or run the containers yet. If `docker compose up --build` fails, please report it.
 
 ## Configuration
 
 | Variable | Service | Default | Purpose |
 |---|---|---|---|
-| `DB_URL`, `DB_USER`, `DB_PASSWORD` | main | local Postgres | database connection |
-| `JWT_SECRET` | main | dev-only value | HS256 key, **≥ 32 bytes** — always override outside local dev |
-| `JWT_TTL` | main | `15m` | access token lifetime |
-| `REFRESH_TTL` | main | `7d` | refresh token lifetime |
-| `LOGIN_MAX_FAILURES` | main | `5` | failed logins before a (tenant, e-mail) is locked for 15 min |
-| `AUTH_RATE_LIMIT` | main | `30` | POSTs to `/api/auth/**` per client IP per minute (`<= 0` disables) |
-| `NOTIFICATION_HOST`, `NOTIFICATION_PORT` | main | `localhost:9090` | where to reach the notification service |
-| `GRPC_PORT` | notification | `9090` | gRPC listen port |
+| `DB_URL`, `DB_USER`, `DB_PASSWORD` | main | local PostgreSQL | Database connection |
+| `JWT_SECRET` | main | a development value | HS256 key, at least 32 bytes. Always change it outside local development. |
+| `JWT_TTL` | main | `15m` | Access token lifetime |
+| `REFRESH_TTL` | main | `7d` | Refresh token lifetime |
+| `LOGIN_MAX_FAILURES` | main | `5` | Failed logins before a tenant and email lock for 15 minutes |
+| `AUTH_RATE_LIMIT` | main | `30` | `POST /api/auth/**` requests per client IP per minute (`0` or less turns it off) |
+| `NOTIFICATION_HOST`, `NOTIFICATION_PORT` | main | `localhost:9090` | Address of the notification service |
+| `GRPC_PORT` | notification | `9090` | gRPC port |
 
-Outbox retry policy lives under `notification.outbox.*` in `main-service/src/main/resources/application.yml` (`poll-interval`, `base-backoff`, `max-backoff`, `max-attempts`, `batch-size`).
+The outbox retry settings are under `notification.outbox.*` in `main-service/src/main/resources/application.yml`. They are `poll-interval`, `base-backoff`, `max-backoff`, `max-attempts` and `batch-size`.
 
-## Known limitations
+## Known limits
 
-Deliberate scope cuts, documented rather than hidden (details in [docs/architecture.md](docs/architecture.md)):
+We left these out on purpose. [docs/architecture.md](docs/architecture.md) has more detail.
 
-- Tenant isolation is enforced in the application layer, not by Postgres row-level security.
-- Notification delivery is at-least-once; de-duplication in the notification service is in memory, so a notification-service restart can in rare cases re-deliver a notification that was already sent. Rows that exhaust their retries stay `FAILED` in `outbox_notifications` until someone re-queues them (no admin endpoint yet).
-- The per-IP rate limiter is in memory per instance; with several instances put a shared limiter (gateway/Redis) in front. Behind a reverse proxy, configure `server.forward-headers-strategy` so the real client IP is used.
-- Each authenticated request does one primary-key user lookup (that is what makes revocation instant); add a short-TTL cache if that ever matters.
-- HS256 with a shared secret; use RS256/JWKS if other services must verify tokens independently.
+- The application code enforces tenant isolation. PostgreSQL row-level security does not.
+- Notifications arrive at least once. The notification service remembers idempotency keys in memory only. If it restarts, it may send a notification twice. Rows that use up all their retries stay `FAILED` in `outbox_notifications` until someone queues them again. No admin endpoint does this yet.
+- The IP rate limiter keeps its counts in memory in each instance. With several instances, put a shared limiter (a gateway or Redis) in front. Behind a reverse proxy, set `server.forward-headers-strategy` so the limiter sees the real client IP.
+- Each authenticated request reads one user row by primary key. This is what makes revocation instant. Add a short cache if it ever becomes slow.
+- Tokens use HS256 with a shared secret. If other services must verify tokens on their own, switch to RS256 and JWKS.

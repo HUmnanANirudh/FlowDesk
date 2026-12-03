@@ -1,9 +1,10 @@
-# API walkthrough
+# API guide
 
-Base URL `http://localhost:8080`. Interactive docs: `/swagger-ui.html` (OpenAPI JSON at `/v3/api-docs`).
-All endpoints except `/api/auth/**` and `/actuator/health` need `Authorization: Bearer <token>`.
+Base URL: `http://localhost:8080`. Interactive docs: `/swagger-ui.html` (OpenAPI JSON at `/v3/api-docs`).
 
-Errors are `application/problem+json`:
+Every endpoint needs the header `Authorization: Bearer <token>`, except `POST /api/auth/register-tenant`, `/login` and `/refresh`, and `/actuator/health`.
+
+Errors use `application/problem+json`:
 
 ```json
 { "status": 400, "detail": "Validation failed", "errors": { "slug": "must be 3-50 letters, digits or dashes" } }
@@ -11,20 +12,20 @@ Errors are `application/problem+json`:
 
 | Status | Meaning |
 |---|---|
-| 400 | validation error / missing reject comment |
-| 401 | missing, invalid, expired or revoked token (logged out / deactivated); bad login; bad refresh token |
-| 403 | role not allowed, or deciding your own request |
-| 404 | not found **or belongs to another tenant** |
-| 409 | slug/e-mail taken, request already decided, concurrent modification |
-| 429 | login locked after repeated failures, or too many `/api/auth/**` calls from one IP; see the `Retry-After` header (seconds) |
+| 400 | Invalid input, or a rejection without a comment |
+| 401 | Missing, invalid, expired or revoked token (after logout or deactivation); wrong login; bad refresh token |
+| 403 | Your role does not allow this, or you tried to decide your own request |
+| 404 | Not found, **or it belongs to another tenant** |
+| 409 | Slug or email already taken, request already decided, or two changes at once |
+| 429 | The login is locked after repeated failures, or one IP sent too many `/api/auth/**` requests. The `Retry-After` header gives the wait in seconds. |
 
-## End-to-end example
+## Example: from tenant to audit trail
 
 ```bash
 H='Content-Type: application/json'
 API=localhost:8080/api
 
-# --- Admin: create the tenant and two colleagues ---------------------------------------------
+# Admin: create the tenant and two colleagues
 ADMIN=$(curl -s $API/auth/register-tenant -H "$H" -d '{
   "tenantName":"Acme","slug":"acme","adminEmail":"admin@acme.com",
   "adminFullName":"Ada Admin","password":"password123"}' | jq -r .accessToken)
@@ -34,20 +35,20 @@ curl -s $API/users -H "$H" -H "Authorization: Bearer $ADMIN" -d '{
 curl -s $API/users -H "$H" -H "Authorization: Bearer $ADMIN" -d '{
   "email":"eve@acme.com","fullName":"Eve Employee","password":"password123","role":"EMPLOYEE"}'
 
-# --- Log in as each of them -------------------------------------------------------------------
+# Log in as each of them
 login() { curl -s $API/auth/login -H "$H" \
   -d "{\"tenantSlug\":\"acme\",\"email\":\"$1\",\"password\":\"password123\"}" | jq -r .accessToken; }
 MGR=$(login mia@acme.com); EMP=$(login eve@acme.com)
 
-# --- Employee submits a leave request ---------------------------------------------------------
+# The employee submits a leave request
 RID=$(curl -s $API/requests -H "$H" -H "Authorization: Bearer $EMP" -d '{
   "type":"LEAVE","title":"Summer break","startDate":"2030-07-01","endDate":"2030-07-10"}' | jq -r .id)
 
-# --- Manager approves (or: POST .../reject with {"comment":"..."} — comment is required) -------
+# The manager approves. To reject, call .../reject instead; a rejection needs a comment.
 curl -s -X POST $API/requests/$RID/approve -H "$H" -H "Authorization: Bearer $MGR" \
   -d '{"comment":"Enjoy!"}'
 
-# --- Audit trail --------------------------------------------------------------------------------
+# Read the audit trail
 curl -s $API/requests/$RID/audit -H "Authorization: Bearer $EMP" | jq
 ```
 
@@ -55,12 +56,12 @@ The audit response:
 
 ```json
 [
-  { "fromStatus": null,        "toStatus": "SUBMITTED", "actorEmail": "eve@acme.com", "comment": null,      "createdAt": "…" },
-  { "fromStatus": "SUBMITTED", "toStatus": "APPROVED",  "actorEmail": "mia@acme.com", "comment": "Enjoy!", "createdAt": "…" }
+  { "fromStatus": null,        "toStatus": "SUBMITTED", "actorEmail": "eve@acme.com", "comment": null,      "createdAt": "..." },
+  { "fromStatus": "SUBMITTED", "toStatus": "APPROVED",  "actorEmail": "mia@acme.com", "comment": "Enjoy!", "createdAt": "..." }
 ]
 ```
 
-Check the notification service received both events:
+To check that the notification service got both events:
 
 ```bash
 docker compose logs notification-service | grep NOTIFICATION
@@ -70,45 +71,45 @@ docker compose logs notification-service | grep NOTIFICATION
 
 ### Auth
 
-Access tokens live 15 minutes. Keep the `refreshToken` and call `/api/auth/refresh` before/after the access token expires. Refresh tokens are **single-use**: each refresh returns a new one, and replaying an old one revokes the whole session family.
+An access token lasts 15 minutes. Keep the `refreshToken` and call `/api/auth/refresh` to get a new pair. Each refresh token works **once**. A refresh returns a new one. If someone replays an old one, the service revokes the whole session.
 
-| Method & path | Auth | Body | Result |
+| Method and path | Auth | Body | Result |
 |---|---|---|---|
-| `POST /api/auth/register-tenant` | public | `tenantName, slug (3-50 [a-z0-9-]), adminEmail, adminFullName, password (8-72)` | `201` `{accessToken, tokenType, expiresInSeconds, refreshToken, tenantId, userId, role}` |
-| `POST /api/auth/login` | public | `tenantSlug, email, password` | `200` same shape; `429` after 5 failed attempts |
-| `POST /api/auth/refresh` | public | `refreshToken` | `200` same shape (new pair); `401` if invalid, expired, revoked or already used |
-| `POST /api/auth/logout` | bearer | — | `204`; all of the caller's access and refresh tokens stop working immediately |
+| `POST /api/auth/register-tenant` | none | `tenantName`, `slug` (3-50 characters of `a-z`, `0-9`, `-`), `adminEmail`, `adminFullName`, `password` (8-72 characters) | `201` with `{accessToken, tokenType, expiresInSeconds, refreshToken, tenantId, userId, role}` |
+| `POST /api/auth/login` | none | `tenantSlug`, `email`, `password` | `200` with the same fields; `429` after 5 failed attempts |
+| `POST /api/auth/refresh` | none | `refreshToken` | `200` with a new pair; `401` if the token is invalid, expired, revoked or already used |
+| `POST /api/auth/logout` | bearer | none | `204`. All access and refresh tokens of the caller stop working at once. |
 
 ```bash
-# renew a session
+# Renew a session
 curl -s $API/auth/refresh -H "$H" -d "{\"refreshToken\":\"$REFRESH\"}"
 ```
 
-### Users (ADMIN)
+### Users (admin only)
 
-| Method & path | Body | Result |
+| Method and path | Body | Result |
 |---|---|---|
-| `POST /api/users` | `email, fullName, password, role (EMPLOYEE\|MANAGER\|ADMIN)` | `201` user |
-| `GET /api/users` | — | users of the caller's tenant |
-| `PATCH /api/users/{id}` | `role` and/or `active` | updated user. Takes effect on that user's next request (their existing token keeps working but with the new role; `active:false` kills all their tokens and blocks login). You can't change yourself (400). |
+| `POST /api/users` | `email`, `fullName`, `password`, `role` (`EMPLOYEE`, `MANAGER` or `ADMIN`) | `201` with the user |
+| `GET /api/users` | none | The users of the caller's tenant |
+| `PATCH /api/users/{id}` | `role` and/or `active` | The updated user. It takes effect on that user's next request. The old token keeps working but carries the new role. `active: false` stops all their tokens and blocks login. You cannot change yourself (400). |
 
 ### Requests
 
-| Method & path | Who | Notes |
+| Method and path | Who | Notes |
 |---|---|---|
-| `POST /api/requests` | anyone | `type` = `LEAVE` (needs `startDate`, `endDate` ≥ start) or `EXPENSE` (needs `amount` > 0); `title` required; `description` optional |
-| `GET /api/requests?status=&page=&size=` | anyone | employees: own; manager/admin: whole tenant; newest first; `size` ≤ 100 |
-| `GET /api/requests/{id}` | anyone | employees: own only (else 404) |
-| `POST /api/requests/{id}/approve` | MANAGER, ADMIN | body `{"comment": "..."}` optional; not own request |
-| `POST /api/requests/{id}/reject` | MANAGER, ADMIN | body `{"comment": "..."}` **required**; not own request |
-| `GET /api/requests/{id}/audit` | anyone who can see the request | oldest first |
+| `POST /api/requests` | anyone | `type` is `LEAVE` (needs `startDate` and an `endDate` on or after it) or `EXPENSE` (needs `amount` above 0). `title` is required. `description` is optional. |
+| `GET /api/requests?status=&page=&size=` | anyone | Employees see their own. Managers and admins see the whole tenant. Newest first. `size` is at most 100. |
+| `GET /api/requests/{id}` | anyone | Employees see only their own (others get 404). |
+| `POST /api/requests/{id}/approve` | manager, admin | Optional body `{"comment": "..."}`. Not your own request. |
+| `POST /api/requests/{id}/reject` | manager, admin | Body `{"comment": "..."}` is **required**. Not your own request. |
+| `GET /api/requests/{id}/audit` | anyone who can see the request | Oldest first. |
 
-### Audit (ADMIN)
+### Audit (admin only)
 
-| Method & path | Result |
+| Method and path | Result |
 |---|---|
-| `GET /api/audit-logs?page=&size=` | tenant-wide, newest first (`size` ≤ 200) |
+| `GET /api/audit-logs?page=&size=` | The audit log of the whole tenant, newest first. `size` is at most 200. |
 
 ### Health
 
-`GET /actuator/health` (public).
+`GET /actuator/health` (no token needed).

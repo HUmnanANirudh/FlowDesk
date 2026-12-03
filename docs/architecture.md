@@ -1,122 +1,126 @@
-# Architecture & design decisions
+# Architecture and design decisions
 
-## Components
+## Parts
 
-| Component | Responsibility | Talks to |
+| Part | Job | Talks to |
 |---|---|---|
-| `main-service` | REST API, authn/authz, workflow, audit, persistence | PostgreSQL, notification-service (gRPC client) |
-| `notification-service` | Receives `SendNotification`, delivers (currently: logs) | — |
-| `proto` | `.proto` contract + generated stubs, shared by both | — |
-| PostgreSQL | System of record | — |
+| `main-service` | REST API, login and permissions, workflow, audit, storage | PostgreSQL, notification-service (gRPC client) |
+| `notification-service` | Receives `SendNotification` and delivers it (today it writes a log line) | nothing |
+| `proto` | The `.proto` contract and generated stubs, used by both services | nothing |
+| PostgreSQL | The system of record | nothing |
 
 ## Data model
 
 ```
-tenants 1───* users 1───* approval_requests 1───* audit_logs
-   │              │                 │                   │
-   └──────────────┴── tenant_id on every table ─────────┘
+tenants 1---* users 1---* approval_requests 1---* audit_logs
+   every table has a tenant_id
 ```
 
-- `users (tenant_id, email)` is unique, so the same e-mail can exist in different tenants. Login therefore takes a tenant slug.
+- `users (tenant_id, email)` is unique. The same email can exist in two tenants, so login takes a tenant slug.
 - `approval_requests` has a `version` column (JPA `@Version`) for optimistic locking.
-- `audit_logs` is append-only: the entity is `@Immutable`, nothing updates or deletes it, and it denormalises `actor_email` so history stays readable if a user changes.
-- Schema is owned by **Flyway** (`db/migration`); Hibernate runs with `ddl-auto: validate`. The SQL is portable so the same migrations run on PostgreSQL and on H2 (tests).
+- `audit_logs` is append-only. The entity is `@Immutable`, and no code updates or deletes rows. The table keeps a copy of `actor_email`, so old rows stay readable if a user changes.
+- Flyway owns the schema (`db/migration`). Hibernate only checks it (`ddl-auto: validate`). The SQL is portable, so the same migrations run on PostgreSQL and on H2 in the tests.
 
 ## Multi-tenancy
 
-1. At login the JWT is minted with a `tenant_id` claim from the user's row.
-2. Spring Security validates the signature/expiry; controllers build a `CurrentUser(userId, tenantId, role, email)` from the verified token.
-3. Every repository method that returns tenant data takes the tenant id (`findByIdAndTenantId`, `findByTenantId…`); there is no unscoped lookup for tenant data.
-4. Cross-tenant ids return **404**, not 403, so existence isn't leaked. The same applies to an employee looking up a colleague's request.
+1. At login, the service puts a `tenant_id` claim in the JWT. The value comes from the user's row.
+2. Spring Security checks the signature and expiry. Controllers build a `CurrentUser(userId, tenantId, role, email)` from the checked token.
+3. Every repository method that returns tenant data takes the tenant id (`findByIdAndTenantId`, `findByTenantId`). No method reads tenant data without it.
+4. A request for another tenant's id returns **404**, not 403, so the answer does not reveal that the id exists. An employee who asks for a colleague's request gets the same 404.
 
-**Trade-off:** this is application-level isolation. A missed `tenantId` filter in new code would leak data. The next hardening step is Postgres row-level security (`SET app.tenant_id` per transaction) as defence in depth. `TenantIsolationTest` exists to catch regressions.
+**Trade-off:** the application code enforces isolation. If a developer forgets the `tenantId` filter in new code, data leaks. The next step is PostgreSQL row-level security (`SET app.tenant_id` in each transaction) as a second barrier. `TenantIsolationTest` catches mistakes like this.
 
 ## Approval workflow
 
 ```
               approve
- SUBMITTED ───────────► APPROVED   (terminal)
-     │       reject
-     └──────────────────► REJECTED   (terminal; comment required)
+ SUBMITTED -------------> APPROVED   (final)
+     |       reject
+     +-------------------> REJECTED   (final; comment required)
 ```
 
-Rules enforced in `RequestService` / `RequestStatus`:
+`RequestService` and `RequestStatus` enforce these rules:
 
-- only `MANAGER`/`ADMIN` decide (403 otherwise; also `@PreAuthorize` at the controller);
-- nobody decides their own request (403);
-- illegal transition → 409; the state machine lives in the `RequestStatus` enum and is unit-tested exhaustively;
-- two concurrent decisions: the optimistic lock makes exactly one win, the other gets 409 and writes no audit row. The request row is flushed *before* the audit insert so the loser fails first.
+- Only a `MANAGER` or `ADMIN` can decide. Others get 403. The controller also checks with `@PreAuthorize`.
+- Nobody can decide their own request (403).
+- An illegal change returns 409. The `RequestStatus` enum holds the state machine, and unit tests cover every case.
+- Two people may decide at once. The optimistic lock lets one win. The other gets 409 and writes no audit row. The code flushes the request row before it inserts the audit row, so the loser fails first.
 
 ## Audit log
 
-`RequestService` writes the audit row in the same `@Transactional` method that changes the status — either both commit or neither does. Creation is recorded as `null → SUBMITTED`. Read access: per request (`/api/requests/{id}/audit`, same visibility as the request) and tenant-wide (`/api/audit-logs`, admin only).
+`RequestService` writes the audit row in the same `@Transactional` method that changes the status. Both commit, or neither does. Creation appears as `null -> SUBMITTED`. You can read the log for one request (`/api/requests/{id}/audit`, visible to anyone who can see that request) or for the whole tenant (`/api/audit-logs`, admin only).
 
-## Notifications: transactional outbox + gRPC
+## Notifications: transactional outbox and gRPC
 
 ```
-RequestService (one DB transaction)
-  ├─ UPDATE approval_requests      (status change)
-  ├─ INSERT audit_logs
-  └─ INSERT outbox_notifications   (status PENDING)      ← commits atomically with the above
-                      │
-        OutboxRelay (@Scheduled, every 1 s)
-          SELECT … WHERE status='PENDING' AND next_attempt_at <= now  FOR UPDATE SKIP LOCKED
-                      │ gRPC SendNotification(idempotency_key = outbox row id, 2 s deadline)
-                      ▼
+RequestService (one database transaction)
+  +- UPDATE approval_requests      (status change)
+  +- INSERT audit_logs
+  +- INSERT outbox_notifications   (status PENDING)    commits with the two above
+                      |
+        OutboxRelay (@Scheduled, every second)
+          SELECT ... WHERE status='PENDING' AND next_attempt_at <= now  FOR UPDATE SKIP LOCKED
+                      | gRPC SendNotification (idempotency_key = outbox row id, 2 second deadline)
+                      v
               notification-service
-          ok → SENT        failure → attempts++, next_attempt_at = now + base·2^(n-1) (≤ 5 min)
-                           attempts == 10 → FAILED (dead letter, logged at ERROR)
+          success -> SENT      failure -> attempts++, next_attempt_at = now + base * 2^(n-1), at most 5 minutes
+                               10th failure -> FAILED (dead letter, logged at ERROR)
 ```
 
-Why this shape:
+Why it works this way:
 
-- **No lost notifications.** The notification is persisted in the same transaction as the change (`OutboxService` is `Propagation.MANDATORY`, so it can't run outside one). If the main service crashes right after commit, the row is still there and the relay sends it after restart. A rolled-back change leaves no row.
-- **Retries.** Failed or timed-out calls are retried with exponential backoff; a long notification-service outage just delays delivery. The service starting later still receives everything (verified by running the main service first).
-- **At-least-once + idempotency.** If the process dies after the gRPC call succeeded but before the row is marked `SENT`, the row is re-sent. Every call carries `idempotency_key` (the outbox row id) and the notification service remembers recent keys (bounded in-memory LRU) and acknowledges a repeat without delivering it again.
-- **Multiple instances.** `FOR UPDATE SKIP LOCKED` lets several main-service instances run relays without claiming the same row.
-- **Approvals never wait on notifications.** The relay runs in the background; the lazy gRPC channel means the main service starts even if the notification service is down.
-- **Why a separate service / gRPC at all:** notifications scale and fail independently of approvals, and the `.proto` is a typed, versioned contract (package `flowdesk.notification.v1`) rather than an ad-hoc JSON call.
+- **No lost notifications.** The notification row commits in the same transaction as the change. `OutboxService` uses `Propagation.MANDATORY`, so it cannot run outside a transaction. If the main service crashes right after the commit, the row survives, and the relay sends it after the restart. A change that rolls back leaves no row.
+- **Retries.** The relay retries failed or slow calls with exponential backoff. A long outage only delays delivery. If the notification service starts late, it still gets every notification. (We tested this by starting the main service first.)
+- **At least once, with idempotency.** The process may die after a successful gRPC call but before the row becomes `SENT`. Then the relay sends the row again. Every call carries an `idempotency_key`, which is the outbox row id. The notification service keeps recent keys in a bounded in-memory LRU map. It acknowledges a repeat and does not deliver it again.
+- **Many instances.** `FOR UPDATE SKIP LOCKED` lets several main-service instances run a relay without taking the same row.
+- **Approvals never wait for notifications.** The relay runs in the background. The gRPC channel connects on first use, so the main service starts even when the notification service is down.
+- **Why a separate service and gRPC.** Notifications can scale and fail on their own. The `.proto` file is a typed, versioned contract (package `flowdesk.notification.v1`), not an ad-hoc JSON call.
 
-Plain `grpc-java` is used instead of a Spring starter: the server is a small `SmartLifecycle` bean and the client a `ManagedChannel` bean — little magic, easy to explain. (gRPC server threads are daemons, so the lifecycle bean also starts one non-daemon thread to keep the JVM alive.)
+We use plain `grpc-java`, not a Spring starter. The server is a small `SmartLifecycle` bean. The client is a `ManagedChannel` bean. There is little hidden behavior. (gRPC server threads are daemon threads, so the lifecycle bean also starts one non-daemon thread to keep the JVM alive.)
 
-**Remaining limits:** the server-side de-duplication window is in memory (a notification-service restart forgets it), and `FAILED` rows need manual re-queueing (set `status='PENDING'`, `attempts=0`). Making the receiver durable (or the e-mail provider idempotent) would close the first gap.
+**Remaining limits:** The notification service forgets its idempotency keys when it restarts. Someone must queue `FAILED` rows again by hand (set `status='PENDING'` and `attempts=0`). A durable store on the receiving side, or an idempotent email provider, would close the first gap.
 
-## Authentication & session lifecycle
+## Authentication and sessions
 
-| Token | Format | Lifetime | Stored |
+| Token | Format | Lifetime | Storage |
 |---|---|---|---|
-| Access | HS256 JWT: `sub`, `tenant_id`, `role`, `email`, `tv` | 15 min | not stored |
+| Access | HS256 JWT with `sub`, `tenant_id`, `role`, `email`, `tv` | 15 minutes | none |
 | Refresh | 32 random bytes, base64url | 7 days | only its SHA-256 hash, in `refresh_tokens` |
 
-**Refresh rotation with reuse detection.** Each login starts a token *family*. `POST /api/auth/refresh` atomically revokes the presented token (`UPDATE … WHERE revoked_at IS NULL`, so concurrent use can't succeed twice) and issues the next one in the family. Presenting an already-rotated token means it leaked, so the **entire family is revoked** and the call returns 401 (the revocation is committed via `noRollbackFor`).
+**Refresh rotation with reuse detection.** Each login starts a token *family*. `POST /api/auth/refresh` revokes the token you send in one atomic step (`UPDATE ... WHERE revoked_at IS NULL`), so two requests cannot both succeed with it. Then it issues the next token in the family. If someone sends a token that was already rotated, the token probably leaked. The service then revokes the **whole family** and returns 401. (`noRollbackFor` makes sure the revocation commits.)
 
-**Instant revocation.** After the JWT signature and expiry are verified, `UserBackedJwtConverter` loads the user row (one PK lookup) and rejects the request if the user is missing or deactivated, or if the token's `tv` claim differs from `users.token_version`. Therefore:
+**Instant revocation.** After the JWT signature and expiry pass, `UserBackedJwtConverter` loads the user row (one primary-key lookup). It rejects the request if the user is missing or deactivated, or if the token's `tv` claim differs from `users.token_version`. So:
 
-- **logout** bumps `token_version` and revokes all refresh tokens → every access token of that user dies immediately ("sign out everywhere");
-- **deactivation** (`PATCH /api/users/{id}` `{"active": false}`) does the same and also blocks new logins;
-- **role changes** need no token invalidation at all: the converter replaces the `role` claim with the database value, so a promotion or demotion applies on the next request with the *same* token. Admins can't change their own role/status, so a tenant can't lock out its last admin.
+- **Logout** raises `token_version` and revokes all refresh tokens. Every access token of that user stops working at once.
+- **Deactivation** (`PATCH /api/users/{id}` with `{"active": false}`) does the same and also blocks new logins.
+- **Role changes** need no token invalidation. The converter replaces the `role` claim with the value from the database. A promotion or demotion applies on the next request with the *same* token. An admin cannot change their own role or status, so a tenant cannot lock out its last admin.
 
 ## Brute-force protection
 
-- **Account lockout.** After 5 failed logins for the same (tenant slug, e-mail) within 15 minutes, that login answers `429` + `Retry-After` for 15 minutes — even for the correct password. The counter is keyed by `SHA-256(slug|email)` and kept in `login_attempts`, so **unknown accounts are throttled exactly like real ones** and the lockout can't be used to discover which e-mails exist. Failures are written in a `REQUIRES_NEW` transaction so they persist although the request ends in an error; a successful login clears the counter. Lockout only blocks *new logins* — existing sessions and other users keep working.
-- **Per-IP rate limit.** A servlet filter limits `POST /api/auth/**` to 30 requests/minute per client IP (fixed window), before any password hashing happens. State is in memory per instance (see README limitations); the client IP is `getRemoteAddr()` unless a trusted proxy is configured.
-- Trade-off: lockout lets someone deliberately lock a known colleague's login for 15 minutes (a denial of service on that account). That is the usual price of lockout; the short duration and the unaffected existing sessions limit the damage, and the IP rate limit slows down the attacker.
+- **Account lockout.** After five failed logins for the same tenant slug and email within 15 minutes, that login returns `429` with `Retry-After` for 15 minutes, even with the correct password. The counter uses the key `SHA-256(slug|email)` in the `login_attempts` table. Unknown accounts get the same treatment as real ones, so the lockout cannot reveal which emails exist. The service writes each failure in a `REQUIRES_NEW` transaction, so it persists even though the request ends in an error. A successful login clears the counter. A lock blocks only *new logins*. Existing sessions and other users keep working.
+- **Per-IP rate limit.** A servlet filter limits `POST /api/auth/**` to 30 requests per minute for each client IP (fixed window). It runs before any password hashing. Each instance keeps the counts in memory. The client IP is `getRemoteAddr()` unless you configure a trusted proxy.
+- **Trade-off:** someone can lock a colleague's login for 15 minutes on purpose. That is the usual cost of lockout. The short lock time and the unaffected sessions limit the harm, and the IP limit slows the attacker.
 
 ## Other security notes
 
-- Stateless; CSRF disabled (no cookies; bearer tokens only).
-- HS256 with a shared secret (≥ 32 bytes, enforced at startup). For multiple independent verifiers, move to RS256/JWKS.
-- Login returns the same 401 for unknown tenant, unknown user, wrong password and deactivated user.
-- Passwords: BCrypt; request validation via Jakarta Bean Validation; errors are RFC 7807 `problem+json` and never include stack traces.
+- The API is stateless. CSRF protection is off because there are no cookies, only bearer tokens.
+- Tokens use HS256 with a shared secret of at least 32 bytes. The service checks this at startup. If several services must verify tokens on their own, move to RS256 and JWKS.
+- Login returns the same 401 for an unknown tenant, an unknown user, a wrong password and a deactivated user.
+- Passwords use BCrypt. Jakarta Bean Validation checks request bodies. Errors use RFC 7807 `problem+json` and never include stack traces.
 
-## Testing strategy
+## Testing approach
 
-See the README. The key design choice: integration tests run the **real Flyway migrations on H2 in PostgreSQL mode**, so they need no Docker and still catch schema/entity drift (`ddl-auto: validate`). What H2 can't cover (real PostgreSQL, container wiring) is verified by running the Compose stack.
-
-## Possible next steps
-
-Postgres RLS · admin endpoint to re-queue `FAILED` notifications · shared (Redis) rate limiter · request cancellation and multi-step approvals · Testcontainers for a Postgres-backed integration suite · metrics/tracing (the actuator is already on the classpath).
+See the README. The integration tests run the **real Flyway migrations on H2 in PostgreSQL mode**. They need no Docker, and they still catch differences between the schema and the entities (`ddl-auto: validate`). H2 cannot cover real PostgreSQL or the container setup. Running the Compose stack covers those.
 
 ## Database
 
-`main-service` only needs a JDBC URL (`DB_URL`, `DB_USER`, `DB_PASSWORD`). Under Docker Compose it uses the bundled `postgres:16` container (data in the `pgdata` volume); Flyway creates the schema on first start. Any other PostgreSQL works by setting those variables.
+`main-service` needs only a JDBC URL (`DB_URL`, `DB_USER`, `DB_PASSWORD`). Under Docker Compose it uses the `postgres:16` container, with data in the `pgdata` volume. Flyway creates the schema on the first start. Any other PostgreSQL server works if you set those variables.
+
+## Possible next steps
+
+- PostgreSQL row-level security.
+- An admin endpoint to queue `FAILED` notifications again.
+- A shared rate limiter (Redis).
+- Request cancellation and multi-step approvals.
+- Testcontainers, for integration tests on real PostgreSQL.
+- Metrics and tracing. The actuator is already on the classpath.

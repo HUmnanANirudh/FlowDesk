@@ -19,6 +19,13 @@ app:
     ttl: ${JWT_TTL:15m}                # access token lifetime
     refresh-ttl: ${REFRESH_TTL:7d}     # refresh token lifetime
 
+  security:
+    login:
+      max-failures: ${LOGIN_MAX_FAILURES:5}        # failed logins per (tenant, e-mail) ...
+      failure-window: 15m                           # ... within this window lock the login for ...
+      lock-duration: 15m                            # ... this long (HTTP 429 + Retry-After)
+    auth-requests-per-minute: ${AUTH_RATE_LIMIT:30} # POSTs to /api/auth/** per client IP; <= 0 disables
+
 notification:
   enabled: true
   host: ${NOTIFICATION_HOST:localhost}

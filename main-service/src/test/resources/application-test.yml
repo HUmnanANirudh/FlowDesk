@@ -1,4 +1,8 @@
 # Test-only tuning, layered on the "h2" profile.
+app:
+  security:
+    auth-requests-per-minute: 0   # many tests log in from the same IP; RateLimitTest turns it on
+
 notification:
   outbox:
     poll-interval: 50ms

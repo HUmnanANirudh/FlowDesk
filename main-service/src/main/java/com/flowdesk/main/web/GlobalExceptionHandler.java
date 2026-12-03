@@ -6,8 +6,10 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -21,8 +23,12 @@ public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     @ExceptionHandler(ApiException.class)
-    ProblemDetail api(ApiException e) {
-        return ProblemDetail.forStatusAndDetail(e.getStatus(), e.getMessage());
+    ResponseEntity<ProblemDetail> api(ApiException e) {
+        var response = ResponseEntity.status(e.getStatus());
+        if (e.getRetryAfterSeconds() != null) {
+            response.header(HttpHeaders.RETRY_AFTER, e.getRetryAfterSeconds().toString());
+        }
+        return response.body(ProblemDetail.forStatusAndDetail(e.getStatus(), e.getMessage()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

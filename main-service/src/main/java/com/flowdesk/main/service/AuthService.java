@@ -25,15 +25,18 @@ public class AuthService {
     private final RefreshTokenService refreshService;
     private final PasswordEncoder encoder;
     private final JwtService jwt;
+    private final LoginAttemptService loginAttempts;
 
     public AuthService(TenantRepository tenants, UserRepository users, RefreshTokenRepository refreshTokens,
-                       RefreshTokenService refreshService, PasswordEncoder encoder, JwtService jwt) {
+                       RefreshTokenService refreshService, PasswordEncoder encoder, JwtService jwt,
+                       LoginAttemptService loginAttempts) {
         this.tenants = tenants;
         this.users = users;
         this.refreshTokens = refreshTokens;
         this.refreshService = refreshService;
         this.encoder = encoder;
         this.jwt = jwt;
+        this.loginAttempts = loginAttempts;
     }
 
     public record Session(String accessToken, long expiresInSeconds, String refreshToken, User user) {
@@ -53,9 +56,23 @@ public class AuthService {
         return newSession(admin);
     }
 
-    /** Deliberately not one big transaction: login protection (next to come) must persist failures. */
+    /**
+     * Login with brute-force protection. Deliberately not one big transaction: a failed attempt
+     * must be persisted even though we then throw. Locked keys answer 429 before any password
+     * check, so the response never reveals whether the account exists.
+     */
     public Session login(String tenantSlug, String email, String password) {
-        return newSession(authenticate(tenantSlug, email, password));
+        String key = LoginAttemptService.key(tenantSlug, email);
+        loginAttempts.assertNotLocked(key);
+        User user;
+        try {
+            user = authenticate(tenantSlug, email, password);
+        } catch (ApiException e) {
+            loginAttempts.recordFailure(key);
+            throw e;
+        }
+        loginAttempts.reset(key);
+        return newSession(user);
     }
 
     User authenticate(String tenantSlug, String email, String password) {

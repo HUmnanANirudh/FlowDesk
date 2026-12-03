@@ -4,47 +4,28 @@
 
 A multi-tenant approval workflow backend. Companies (tenants) manage **leave** and **expense** requests; employees submit, managers and admins approve or reject, and every status change is written to an **audit trail**. Notifications are handled by a separate service that the main service calls over **gRPC**.
 
-**Stack:** Java 21 · Spring Boot 3.4 · PostgreSQL (local or Neon) · Spring Security (JWT) · Flyway · gRPC · Docker Compose
+**Stack:** Java 21 · Spring Boot 3.4 · PostgreSQL · Spring Security (JWT) · Flyway · gRPC · Docker Compose
 
 ```
- clients ──HTTP + JWT──► main-service ──JDBC──► PostgreSQL (Neon or local container)
+ clients ──HTTP + JWT──► main-service ──JDBC──► PostgreSQL
                               │
                               └── gRPC SendNotification (after commit, async) ──► notification-service
 ```
 
-`main-service` and `notification-service` (plus an optional local Postgres) run together under Docker Compose.
+All three run together under Docker Compose.
 
 ## Quick start
 
-Requires Docker with the Compose plugin (or just a JDK 21 — see [Running without Docker](#running-without-docker)).
-
-### Option A — Neon (hosted Postgres)
-
-1. In the Neon console, copy the **direct** (non-pooled) connection details. Flyway needs a direct connection; the `-pooler` endpoint can break migrations.
-2. Create `.env` (see `.env.example`; it's gitignored) with the JDBC form of those details plus a JWT secret:
-
-   ```bash
-   DB_URL=jdbc:postgresql://ep-your-endpoint.region.aws.neon.tech/neondb?sslmode=require
-   DB_USER=neondb_owner
-   DB_PASSWORD=your-password
-   JWT_SECRET=$(openssl rand -base64 48)   # paste the value; must be >= 32 bytes
-   ```
-3. Start the stack (the override file turns off the local Postgres container):
-
-   ```bash
-   docker compose -f docker-compose.yml -f docker-compose.neon.yml up --build
-   ```
-
-### Option B — local Postgres container
+Requires Docker with the Compose plugin.
 
 ```bash
 docker compose up --build
 ```
 
-### Then
+This starts PostgreSQL, the notification service and the main service. Flyway creates the schema on first start.
 
 - API: <http://localhost:8080> · Swagger UI: <http://localhost:8080/swagger-ui.html> · health: `/actuator/health`
-- Flyway creates the schema on first start (either option).
+- Optional: copy `.env.example` to `.env` to set your own `JWT_SECRET` / `POSTGRES_PASSWORD` (Compose reads it automatically).
 
 Try it (needs `jq`):
 
@@ -102,8 +83,7 @@ proto/                  gRPC contract (.proto) + generated stubs
 main-service/           REST API, JPA, Flyway migrations, security, workflow, audit, gRPC client
 notification-service/   gRPC server with the single SendNotification method
 docs/                   architecture notes + API walkthrough
-docker-compose.yml      notification-service + main-service + local postgres
-docker-compose.neon.yml override: use Neon / any hosted Postgres instead of the local container
+docker-compose.yml      postgres + notification-service + main-service
 ```
 
 ## Testing
@@ -122,25 +102,28 @@ CI (`.github/workflows/ci.yml`) runs `./mvnw verify` on every push.
 
 ### Running without Docker
 
+You need a JDK 21 and either a PostgreSQL instance or nothing at all (in-memory H2).
+
 ```bash
 ./mvnw -q package -DskipTests
 
 # terminal 1 — notification service (gRPC on :9090)
 java -jar notification-service/target/notification-service-*.jar
 
-# terminal 2 — main service on :8080, against Neon (reads the same .env as above) ...
-set -a; . ./.env; set +a
-java -jar main-service/target/main-service-*.jar
-
-# ... or with no database at all (in-memory H2, data lost on exit):
+# terminal 2 — main service on :8080, in-memory H2 (data is lost on exit)
 java -jar main-service/target/main-service-*.jar --spring.profiles.active=h2
+
+# ... or against your own PostgreSQL (defaults: localhost:5432, db/user/password "flowdesk")
+DB_URL=jdbc:postgresql://localhost:5432/flowdesk DB_USER=flowdesk DB_PASSWORD=flowdesk \
+  java -jar main-service/target/main-service-*.jar
 ```
 
 ### What has been verified
 
-- `./mvnw verify` — all unit/integration tests pass (39).
-- The full flow against a **real Neon PostgreSQL** with both services running as separate processes: tenant registration, users, login, RBAC, submit → approve, 409 on a second decision, audit rows, cross-tenant 404s, and both notifications arriving at the notification service over gRPC.
-- The Docker images / Compose files are validated with `docker compose config`; build and run them with the commands above.
+- `./mvnw verify` — all unit/integration tests pass (39), on in-memory H2 (PostgreSQL mode) with the real Flyway migrations.
+- The full flow with both services running as separate processes: tenant registration, users, login, RBAC, submit → approve, 409 on a second decision, audit rows, cross-tenant 404s, and both notifications arriving at the notification service over gRPC.
+- The Flyway migration and Hibernate schema validation were also confirmed once against a real PostgreSQL 18 server.
+- The Docker images and Compose file are validated with `docker compose config`, but the containers themselves have not been built or run by the author — report any problem with `docker compose up --build`.
 
 ## Configuration
 

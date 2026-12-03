@@ -87,6 +87,6 @@ See the README. The key design choice: integration tests run the **real Flyway m
 
 Postgres RLS · outbox + retries for notifications · refresh tokens / revocation · request cancellation and multi-step approvals · Testcontainers for a Postgres-backed integration suite · metrics/tracing (the actuator is already on the classpath).
 
-## Database: local Postgres or Neon
+## Database
 
-`main-service` only needs a JDBC URL (`DB_URL`, `DB_USER`, `DB_PASSWORD`), so it runs against the bundled Postgres container or a managed database such as [Neon](https://neon.tech). Flyway creates the schema on first start either way. Use Neon's **direct** (non-pooled) connection for the service: Flyway takes a session-level lock that PgBouncer's transaction pooling doesn't support.
+`main-service` only needs a JDBC URL (`DB_URL`, `DB_USER`, `DB_PASSWORD`). Under Docker Compose it uses the bundled `postgres:16` container (data in the `pgdata` volume); Flyway creates the schema on first start. Any other PostgreSQL works by setting those variables.

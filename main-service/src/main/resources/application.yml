@@ -1,0 +1,35 @@
+spring:
+  application:
+    name: main-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/flowdesk}
+    username: ${DB_USER:flowdesk}
+    password: ${DB_PASSWORD:flowdesk}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # schema is owned by Flyway; Hibernate only checks it matches
+  flyway:
+    enabled: true
+
+app:
+  jwt:
+    # Dev-only default. Always override JWT_SECRET (>= 32 bytes) outside local development.
+    secret: ${JWT_SECRET:dev-only-secret-change-me-dev-only-secret}
+    ttl: ${JWT_TTL:1h}
+
+notification:
+  enabled: true
+  host: ${NOTIFICATION_HOST:localhost}
+  port: ${NOTIFICATION_PORT:9090}
+  timeout: 2s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html

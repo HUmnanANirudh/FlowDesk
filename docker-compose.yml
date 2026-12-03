@@ -1,0 +1,48 @@
+# docker compose up --build
+#   main-service          http://localhost:8080   (REST API, Swagger UI at /swagger-ui.html)
+#   notification-service  gRPC :9090 (internal to the compose network)
+#   postgres              internal to the compose network
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: flowdesk
+      POSTGRES_USER: flowdesk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowdesk}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowdesk -d flowdesk"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    environment:
+      GRPC_PORT: 9090
+
+  main-service:
+    build:
+      context: .
+      dockerfile: main-service/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      notification-service:
+        condition: service_started
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/flowdesk
+      DB_USER: flowdesk
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-flowdesk}
+      # >= 32 bytes. Override in a real deployment (see .env.example).
+      JWT_SECRET: ${JWT_SECRET:-compose-dev-secret-change-me-compose-dev-secret}
+      NOTIFICATION_HOST: notification-service
+      NOTIFICATION_PORT: 9090
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:

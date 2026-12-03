@@ -11,7 +11,11 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.boot.test.util.TestPropertyValues;
+import org.springframework.context.ApplicationContextInitializer;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Import;
+import org.springframework.test.context.ContextConfiguration;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -22,7 +26,21 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 @AutoConfigureMockMvc
 @ActiveProfiles({"h2", "test"})
 @Import(TestNotificationConfig.class)
+@ContextConfiguration(initializers = ApiTestSupport.PrivateDatabase.class)
 public abstract class ApiTestSupport {
+
+    /**
+     * Gives every Spring context its own in-memory database. Test contexts are cached and stay alive
+     * for the whole run; if they shared one database, the outbox relay of an idle cached context
+     * would pick up rows created by the running test and deliver them with the wrong fake client.
+     */
+    public static class PrivateDatabase implements ApplicationContextInitializer<ConfigurableApplicationContext> {
+        @Override
+        public void initialize(ConfigurableApplicationContext ctx) {
+            TestPropertyValues.of("spring.datasource.url=jdbc:h2:mem:" + UUID.randomUUID()
+                    + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1").applyTo(ctx);
+        }
+    }
 
     @Autowired
     protected MockMvc mvc;

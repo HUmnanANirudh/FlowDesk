@@ -37,8 +37,8 @@ TOKEN=$(curl -s localhost:8080/api/auth/register-tenant -H 'Content-Type: applic
   "tenantName":"Acme","slug":"acme","adminEmail":"admin@acme.com",
   "adminFullName":"Ada Admin","password":"password123"}' | jq -r .accessToken)
 
-# 2. Submit a request and approve it (admins may approve other people's requests;
-#    see docs/api.md for the full employee -> manager flow)
+# 2. Submit a request. (You can't approve your own request — see docs/api.md for the
+#    full employee -> manager approval flow and the audit trail.)
 curl -s localhost:8080/api/requests -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"type":"EXPENSE","title":"Conference ticket","amount":450.00}'
 ```

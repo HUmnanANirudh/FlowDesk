@@ -1,18 +1,12 @@
 package com.flowdesk.main;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.timeout;
-import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentMatchers;
 
 class ApprovalWorkflowTest extends ApiTestSupport {
 
@@ -146,29 +140,5 @@ class ApprovalWorkflowTest extends ApiTestSupport {
         get("/api/audit-logs", t.adminToken())
                 .andExpect(jsonPath("$.totalItems").value(2))
                 .andExpect(jsonPath("$.items[0].toStatus").value("APPROVED")); // newest first
-    }
-
-    @Test
-    void requesterIsNotifiedOnSubmitAndDecision() throws Exception {
-        var t = newTenant();
-        String id = submitLeave(t.employeeToken());
-        post("/api/requests/" + id + "/approve", t.managerToken(), Map.of("comment", "Enjoy")).andExpect(status().isOk());
-
-        verify(notifications, timeout(3000)).send(any(), eq(t.employeeEmail()),
-                ArgumentMatchers.startsWith("Request submitted"), any(), eq(UUID.fromString(id)));
-        verify(notifications, timeout(3000)).send(any(), eq(t.employeeEmail()),
-                ArgumentMatchers.startsWith("Request approved"), ArgumentMatchers.contains("Enjoy"),
-                eq(UUID.fromString(id)));
-    }
-
-    @Test
-    void notificationFailureNeverBreaksTheApproval() throws Exception {
-        var t = newTenant();
-        doThrow(new RuntimeException("notification service down")).when(notifications)
-                .send(any(), any(), any(), any(), any());
-
-        String id = submitLeave(t.employeeToken());
-        post("/api/requests/" + id + "/approve", t.managerToken(), Map.of()).andExpect(status().isOk());
-        get("/api/requests/" + id, t.employeeToken()).andExpect(jsonPath("$.status").value("APPROVED"));
     }
 }

@@ -21,6 +21,9 @@ message SendNotificationRequest {
   string subject = 3;
   string body = 4;
   string request_id = 5;  // optional: approval request that triggered this
+  // Stable per logical notification. The caller retries with the same key; the server
+  // must not deliver the same key twice (it returns the original notification_id instead).
+  string idempotency_key = 6;
 }
 
 message SendNotificationResponse {

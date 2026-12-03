@@ -27,7 +27,8 @@ public class GrpcNotificationClient implements NotificationClient {
     }
 
     @Override
-    public boolean send(UUID tenantId, String recipient, String subject, String body, UUID requestId) {
+    public boolean send(UUID tenantId, String recipient, String subject, String body, UUID requestId,
+                        UUID idempotencyKey) {
         try {
             var response = stub.withDeadlineAfter(timeout.toMillis(), TimeUnit.MILLISECONDS)
                     .sendNotification(SendNotificationRequest.newBuilder()
@@ -36,6 +37,7 @@ public class GrpcNotificationClient implements NotificationClient {
                             .setSubject(subject)
                             .setBody(body)
                             .setRequestId(requestId.toString())
+                            .setIdempotencyKey(idempotencyKey.toString())
                             .build());
             return response.getAccepted();
         } catch (StatusRuntimeException e) {

@@ -1,0 +1,7 @@
+# Test-only tuning, layered on the "h2" profile.
+notification:
+  outbox:
+    poll-interval: 50ms
+    base-backoff: 20ms
+    max-backoff: 100ms
+    max-attempts: 5

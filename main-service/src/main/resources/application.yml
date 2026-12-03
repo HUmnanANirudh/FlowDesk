@@ -23,6 +23,11 @@ notification:
   host: ${NOTIFICATION_HOST:localhost}
   port: ${NOTIFICATION_PORT:9090}
   timeout: 2s
+  outbox:            # retry policy of the notification outbox relay
+    poll-interval: 1s
+    base-backoff: 5s   # delay after the 1st failure; doubles each time...
+    max-backoff: 5m    # ...up to this cap
+    max-attempts: 10   # then the row is parked as FAILED
 
 management:
   endpoints:

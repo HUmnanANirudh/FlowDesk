@@ -4,7 +4,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.flowdesk.main.notification.NotificationClient;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -12,7 +11,8 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.context.annotation.Import;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
@@ -20,15 +20,21 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 /** Boots the full app on in-memory H2 (PostgreSQL mode, real Flyway migrations) and offers tiny API helpers. */
 @SpringBootTest
 @AutoConfigureMockMvc
-@ActiveProfiles("h2")
+@ActiveProfiles({"h2", "test"})
+@Import(TestNotificationConfig.class)
 public abstract class ApiTestSupport {
 
     @Autowired
     protected MockMvc mvc;
     @Autowired
     protected ObjectMapper json;
-    @MockitoBean
-    protected NotificationClient notifications;
+    @Autowired
+    protected RecordingNotificationClient notifications;
+
+    @BeforeEach
+    void resetNotifications() {
+        notifications.reset();
+    }
 
     /** A freshly created tenant with one user per role. */
     public record Tenant(String slug, String adminToken, String managerToken, String employeeToken,

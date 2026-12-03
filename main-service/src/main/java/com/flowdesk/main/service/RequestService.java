@@ -4,7 +4,7 @@ import com.flowdesk.main.domain.ApprovalRequest;
 import com.flowdesk.main.domain.AuditLog;
 import com.flowdesk.main.domain.RequestStatus;
 import com.flowdesk.main.domain.RequestType;
-import com.flowdesk.main.notification.RequestStatusChanged;
+import com.flowdesk.main.notification.OutboxService;
 import com.flowdesk.main.repo.ApprovalRequestRepository;
 import com.flowdesk.main.repo.AuditLogRepository;
 import com.flowdesk.main.repo.UserRepository;
@@ -13,7 +13,6 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
@@ -30,14 +29,14 @@ public class RequestService {
     private final ApprovalRequestRepository requests;
     private final AuditLogRepository audit;
     private final UserRepository users;
-    private final ApplicationEventPublisher events;
+    private final OutboxService outbox;
 
     public RequestService(ApprovalRequestRepository requests, AuditLogRepository audit,
-                          UserRepository users, ApplicationEventPublisher events) {
+                          UserRepository users, OutboxService outbox) {
         this.requests = requests;
         this.audit = audit;
         this.users = users;
-        this.events = events;
+        this.outbox = outbox;
     }
 
     public record NewRequest(RequestType type, String title, String description,
@@ -50,7 +49,7 @@ public class RequestService {
         ApprovalRequest request = requests.save(new ApprovalRequest(caller.tenantId(), caller.userId(),
                 in.type(), in.title(), in.description(), in.amount(), in.startDate(), in.endDate()));
         record(caller, request, null, RequestStatus.SUBMITTED, null);
-        publish(caller, request, null);
+        enqueueNotification(caller, request, null);
         return request;
     }
 
@@ -74,7 +73,7 @@ public class RequestService {
         request.decide(target, caller.userId(), comment);
         requests.saveAndFlush(request); // flush so a concurrent decision fails here, before audit/notify
         record(caller, request, from, target, comment);
-        publish(caller, request, comment);
+        enqueueNotification(caller, request, comment);
         return request;
     }
 
@@ -117,11 +116,11 @@ public class RequestService {
                 from, to, comment));
     }
 
-    private void publish(CurrentUser caller, ApprovalRequest request, String comment) {
+    private void enqueueNotification(CurrentUser caller, ApprovalRequest request, String comment) {
         String requesterEmail = users.findByIdAndTenantId(request.getRequesterId(), caller.tenantId())
                 .orElseThrow().getEmail();
-        events.publishEvent(new RequestStatusChanged(caller.tenantId(), request.getId(),
-                requesterEmail, request.getTitle(), request.getStatus(), comment));
+        // Same transaction as the status change + audit row: all three commit or none do.
+        outbox.enqueueStatusChange(request, requesterEmail, comment);
     }
 
     private static void validate(NewRequest in) {

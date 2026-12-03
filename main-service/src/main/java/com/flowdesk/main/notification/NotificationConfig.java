@@ -27,7 +27,7 @@ public class NotificationConfig {
     @Bean
     @ConditionalOnProperty(name = "notification.enabled", havingValue = "false")
     NotificationClient noopNotificationClient() {
-        return (tenantId, recipient, subject, body, requestId) -> {
+        return (tenantId, recipient, subject, body, requestId, key) -> {
             log.info("Notifications disabled; skipping '{}' to {}", subject, recipient);
             return false;
         };

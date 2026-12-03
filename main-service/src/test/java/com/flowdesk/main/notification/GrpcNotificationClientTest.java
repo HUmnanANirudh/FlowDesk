@@ -47,9 +47,10 @@ class GrpcNotificationClientTest {
         }).build().start();
         UUID tenant = UUID.randomUUID();
         UUID request = UUID.randomUUID();
+        UUID key = UUID.randomUUID();
 
         boolean ok = clientFor(server.getPort(), Duration.ofSeconds(2))
-                .send(tenant, "a@b.com", "Subject", "Body", request);
+                .send(tenant, "a@b.com", "Subject", "Body", request, key);
 
         assertThat(ok).isTrue();
         assertThat(received).singleElement().satisfies(r -> {
@@ -58,6 +59,7 @@ class GrpcNotificationClientTest {
             assertThat(r.getSubject()).isEqualTo("Subject");
             assertThat(r.getBody()).isEqualTo("Body");
             assertThat(r.getRequestId()).isEqualTo(request.toString());
+            assertThat(r.getIdempotencyKey()).isEqualTo(key.toString());
         });
     }
 
@@ -70,7 +72,7 @@ class GrpcNotificationClientTest {
         }
 
         boolean ok = clientFor(closedPort, Duration.ofMillis(500))
-                .send(UUID.randomUUID(), "a@b.com", "s", "b", UUID.randomUUID());
+                .send(UUID.randomUUID(), "a@b.com", "s", "b", UUID.randomUUID(), UUID.randomUUID());
 
         assertThat(ok).isFalse();
     }
@@ -85,7 +87,7 @@ class GrpcNotificationClientTest {
         }).build().start();
 
         boolean ok = clientFor(server.getPort(), Duration.ofMillis(200))
-                .send(UUID.randomUUID(), "a@b.com", "s", "b", UUID.randomUUID());
+                .send(UUID.randomUUID(), "a@b.com", "s", "b", UUID.randomUUID(), UUID.randomUUID());
 
         assertThat(ok).isFalse();
     }

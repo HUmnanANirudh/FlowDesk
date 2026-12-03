@@ -63,4 +63,26 @@ class NotificationGrpcServiceTest {
                 .isInstanceOfSatisfying(StatusRuntimeException.class,
                         e -> assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT));
     }
+
+    @Test
+    void sameIdempotencyKeyIsAcknowledgedWithTheSameIdAndNotDeliveredTwice() {
+        var request = SendNotificationRequest.newBuilder().setRecipient("a@b.com").setSubject("s")
+                .setIdempotencyKey("key-1").build();
+
+        var first = stub.sendNotification(request);
+        var second = stub.sendNotification(request);
+        var other = stub.sendNotification(request.toBuilder().setIdempotencyKey("key-2").build());
+
+        assertThat(second.getAccepted()).isTrue();
+        assertThat(second.getNotificationId()).isEqualTo(first.getNotificationId());
+        assertThat(other.getNotificationId()).isNotEqualTo(first.getNotificationId());
+    }
+
+    @Test
+    void requestsWithoutAKeyAreAlwaysDelivered() {
+        var request = SendNotificationRequest.newBuilder().setRecipient("a@b.com").setSubject("s").build();
+
+        assertThat(stub.sendNotification(request).getNotificationId())
+                .isNotEqualTo(stub.sendNotification(request).getNotificationId());
+    }
 }

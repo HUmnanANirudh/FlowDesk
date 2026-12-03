@@ -28,6 +28,13 @@ public class User {
     @Column(nullable = false)
     private Role role;
 
+    @Column(nullable = false)
+    private boolean active = true;
+
+    /** Embedded in every access token (claim "tv"); bumping it invalidates all of the user's tokens. */
+    @Column(name = "token_version", nullable = false)
+    private int tokenVersion;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt = Instant.now();
 
@@ -42,11 +49,25 @@ public class User {
         this.role = role;
     }
 
+    public void changeRole(Role newRole) {
+        this.role = newRole;
+    }
+
+    public void setActive(boolean active) {
+        this.active = active;
+    }
+
+    public void invalidateTokens() {
+        this.tokenVersion++;
+    }
+
     public UUID getId() { return id; }
     public UUID getTenantId() { return tenantId; }
     public String getEmail() { return email; }
     public String getPasswordHash() { return passwordHash; }
     public String getFullName() { return fullName; }
     public Role getRole() { return role; }
+    public boolean isActive() { return active; }
+    public int getTokenVersion() { return tokenVersion; }
     public Instant getCreatedAt() { return createdAt; }
 }

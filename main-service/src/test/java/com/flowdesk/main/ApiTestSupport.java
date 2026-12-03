@@ -47,6 +47,13 @@ public abstract class ApiTestSupport {
         return mvc.perform(req);
     }
 
+    protected ResultActions patch(String url, String token, Object body) throws Exception {
+        var req = MockMvcRequestBuilders.patch(url).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(body));
+        if (token != null) req.header("Authorization", "Bearer " + token);
+        return mvc.perform(req);
+    }
+
     protected ResultActions get(String url, String token) throws Exception {
         var req = MockMvcRequestBuilders.get(url);
         if (token != null) req.header("Authorization", "Bearer " + token);

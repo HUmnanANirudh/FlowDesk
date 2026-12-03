@@ -34,6 +34,7 @@ public class JwtService {
                 .claim("tenant_id", user.getTenantId().toString())
                 .claim("role", user.getRole().name())
                 .claim("email", user.getEmail())
+                .claim("tv", user.getTokenVersion())
                 .build();
         return encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims))
                 .getTokenValue();

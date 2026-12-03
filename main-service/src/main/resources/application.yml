@@ -16,7 +16,8 @@ app:
   jwt:
     # Dev-only default. Always override JWT_SECRET (>= 32 bytes) outside local development.
     secret: ${JWT_SECRET:dev-only-secret-change-me-dev-only-secret}
-    ttl: ${JWT_TTL:1h}
+    ttl: ${JWT_TTL:15m}                # access token lifetime
+    refresh-ttl: ${REFRESH_TTL:7d}     # refresh token lifetime
 
 notification:
   enabled: true

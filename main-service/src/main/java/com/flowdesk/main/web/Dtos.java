@@ -35,11 +35,19 @@ public final class Dtos {
     public record LoginRequest(@NotBlank String tenantSlug, @NotBlank String email, @NotBlank String password) {
     }
 
-    public record AuthResponse(String accessToken, String tokenType, long expiresInSeconds,
+    public record RefreshRequest(@NotBlank String refreshToken) {
+    }
+
+    public record AuthResponse(String accessToken, String tokenType, long expiresInSeconds, String refreshToken,
                                UUID tenantId, UUID userId, Role role) {
-        public static AuthResponse of(String token, long ttl, User user) {
-            return new AuthResponse(token, "Bearer", ttl, user.getTenantId(), user.getId(), user.getRole());
+        public static AuthResponse of(com.flowdesk.main.service.AuthService.Session s) {
+            return new AuthResponse(s.accessToken(), "Bearer", s.expiresInSeconds(), s.refreshToken(),
+                    s.user().getTenantId(), s.user().getId(), s.user().getRole());
         }
+    }
+
+    /** At least one field must be set. */
+    public record UpdateUserRequest(Role role, Boolean active) {
     }
 
     public record CreateUserRequest(
@@ -49,9 +57,11 @@ public final class Dtos {
             @NotNull Role role) {
     }
 
-    public record UserResponse(UUID id, String email, String fullName, Role role, Instant createdAt) {
+    public record UserResponse(UUID id, String email, String fullName, Role role, boolean active,
+                               Instant createdAt) {
         public static UserResponse of(User u) {
-            return new UserResponse(u.getId(), u.getEmail(), u.getFullName(), u.getRole(), u.getCreatedAt());
+            return new UserResponse(u.getId(), u.getEmail(), u.getFullName(), u.getRole(), u.isActive(),
+                    u.getCreatedAt());
         }
     }
 

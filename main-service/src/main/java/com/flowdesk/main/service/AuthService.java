@@ -1,11 +1,15 @@
 package com.flowdesk.main.service;
 
+import com.flowdesk.main.domain.RefreshToken;
 import com.flowdesk.main.domain.Role;
 import com.flowdesk.main.domain.Tenant;
 import com.flowdesk.main.domain.User;
+import com.flowdesk.main.repo.RefreshTokenRepository;
 import com.flowdesk.main.repo.TenantRepository;
 import com.flowdesk.main.repo.UserRepository;
+import com.flowdesk.main.security.CurrentUser;
 import com.flowdesk.main.security.JwtService;
+import java.time.Instant;
 import java.util.Locale;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -17,17 +21,22 @@ public class AuthService {
 
     private final TenantRepository tenants;
     private final UserRepository users;
+    private final RefreshTokenRepository refreshTokens;
+    private final RefreshTokenService refreshService;
     private final PasswordEncoder encoder;
     private final JwtService jwt;
 
-    public AuthService(TenantRepository tenants, UserRepository users, PasswordEncoder encoder, JwtService jwt) {
+    public AuthService(TenantRepository tenants, UserRepository users, RefreshTokenRepository refreshTokens,
+                       RefreshTokenService refreshService, PasswordEncoder encoder, JwtService jwt) {
         this.tenants = tenants;
         this.users = users;
+        this.refreshTokens = refreshTokens;
+        this.refreshService = refreshService;
         this.encoder = encoder;
         this.jwt = jwt;
     }
 
-    public record Session(String token, long expiresInSeconds, User user) {
+    public record Session(String accessToken, long expiresInSeconds, String refreshToken, User user) {
     }
 
     /** Creates a tenant together with its first ADMIN and logs that admin in. */
@@ -41,19 +50,66 @@ public class AuthService {
         Tenant tenant = tenants.save(new Tenant(tenantName, normalizedSlug));
         User admin = users.save(new User(tenant.getId(), normalize(adminEmail),
                 encoder.encode(password), adminFullName, Role.ADMIN));
-        return new Session(jwt.issue(admin), jwt.ttlSeconds(), admin);
+        return newSession(admin);
     }
 
-    @Transactional(readOnly = true)
+    /** Deliberately not one big transaction: login protection (next to come) must persist failures. */
     public Session login(String tenantSlug, String email, String password) {
-        // Same error for unknown tenant / unknown user / wrong password: don't leak which one.
+        return newSession(authenticate(tenantSlug, email, password));
+    }
+
+    User authenticate(String tenantSlug, String email, String password) {
+        // Same error for unknown tenant / unknown user / wrong password / disabled user: don't leak which.
         var invalid = new ApiException(HttpStatus.UNAUTHORIZED, "Invalid credentials");
         Tenant tenant = tenants.findBySlug(tenantSlug.toLowerCase(Locale.ROOT)).orElseThrow(() -> invalid);
         User user = users.findByTenantIdAndEmail(tenant.getId(), normalize(email)).orElseThrow(() -> invalid);
-        if (!encoder.matches(password, user.getPasswordHash())) {
+        if (!encoder.matches(password, user.getPasswordHash()) || !user.isActive()) {
             throw invalid;
         }
-        return new Session(jwt.issue(user), jwt.ttlSeconds(), user);
+        return user;
+    }
+
+    Session newSession(User user) {
+        return new Session(jwt.issue(user), jwt.ttlSeconds(), refreshService.startFamily(user), user);
+    }
+
+    /**
+     * Exchanges a refresh token for a new access + refresh token pair (rotation). Presenting a token
+     * that was already rotated means it was probably stolen, so the whole family is revoked.
+     * {@code noRollbackFor}: that revocation must be committed even though we then answer 401.
+     */
+    @Transactional(noRollbackFor = ApiException.class)
+    public Session refresh(String rawRefreshToken) {
+        var invalid = new ApiException(HttpStatus.UNAUTHORIZED, "Invalid refresh token");
+        Instant now = Instant.now();
+        RefreshToken stored = refreshTokens.findByTokenHash(RefreshTokenService.hash(rawRefreshToken))
+                .orElseThrow(() -> invalid);
+
+        if (stored.getRevokedAt() != null) {
+            refreshTokens.revokeFamily(stored.getFamilyId(), now);
+            throw invalid;
+        }
+        if (stored.getExpiresAt().isBefore(now)) {
+            throw invalid;
+        }
+        User user = users.findByIdAndTenantId(stored.getUserId(), stored.getTenantId())
+                .filter(User::isActive).orElseThrow(() -> invalid);
+
+        if (refreshTokens.revoke(stored.getId(), now) == 0) { // lost a race with a concurrent refresh
+            refreshTokens.revokeFamily(stored.getFamilyId(), now);
+            throw invalid;
+        }
+        return new Session(jwt.issue(user), jwt.ttlSeconds(),
+                refreshService.issue(user, stored.getFamilyId()), user);
+    }
+
+    /** Signs the caller out everywhere: all access tokens die immediately, all refresh tokens are revoked. */
+    @Transactional
+    public void logout(CurrentUser caller) {
+        User user = users.findByIdAndTenantId(caller.userId(), caller.tenantId()).orElseThrow();
+        user.invalidateTokens();
+        users.save(user);
+        refreshTokens.revokeAllForUser(user.getId(), Instant.now());
     }
 
     static String normalize(String email) {

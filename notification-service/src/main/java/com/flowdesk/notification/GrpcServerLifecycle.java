@@ -31,8 +31,21 @@ public class GrpcServerLifecycle implements SmartLifecycle {
         try {
             server = ServerBuilder.forPort(port).addService(service).build().start();
             log.info("gRPC server listening on port {}", server.getPort());
+            // gRPC's own threads are daemons and this app has no web server, so without a
+            // non-daemon thread the JVM would exit as soon as startup finishes.
+            Thread keepAlive = new Thread(this::awaitTermination, "grpc-await-termination");
+            keepAlive.setDaemon(false);
+            keepAlive.start();
         } catch (IOException e) {
             throw new IllegalStateException("Could not start gRPC server on port " + port, e);
+        }
+    }
+
+    private void awaitTermination() {
+        try {
+            server.awaitTermination();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

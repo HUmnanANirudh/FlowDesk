@@ -12,10 +12,11 @@ Errors are `application/problem+json`:
 | Status | Meaning |
 |---|---|
 | 400 | validation error / missing reject comment |
-| 401 | missing, invalid or expired token; bad login |
+| 401 | missing, invalid, expired or revoked token (logged out / deactivated); bad login; bad refresh token |
 | 403 | role not allowed, or deciding your own request |
 | 404 | not found **or belongs to another tenant** |
 | 409 | slug/e-mail taken, request already decided, concurrent modification |
+| 429 | login locked after repeated failures, or too many `/api/auth/**` calls from one IP; see the `Retry-After` header (seconds) |
 
 ## End-to-end example
 
@@ -67,12 +68,21 @@ docker compose logs notification-service | grep NOTIFICATION
 
 ## Endpoint reference
 
-### Auth (public)
+### Auth
 
-| Method & path | Body | Result |
-|---|---|---|
-| `POST /api/auth/register-tenant` | `tenantName, slug (3-50 [a-z0-9-]), adminEmail, adminFullName, password (8-72)` | `201` `{accessToken, tokenType, expiresInSeconds, tenantId, userId, role}` |
-| `POST /api/auth/login` | `tenantSlug, email, password` | `200` same shape |
+Access tokens live 15 minutes. Keep the `refreshToken` and call `/api/auth/refresh` before/after the access token expires. Refresh tokens are **single-use**: each refresh returns a new one, and replaying an old one revokes the whole session family.
+
+| Method & path | Auth | Body | Result |
+|---|---|---|---|
+| `POST /api/auth/register-tenant` | public | `tenantName, slug (3-50 [a-z0-9-]), adminEmail, adminFullName, password (8-72)` | `201` `{accessToken, tokenType, expiresInSeconds, refreshToken, tenantId, userId, role}` |
+| `POST /api/auth/login` | public | `tenantSlug, email, password` | `200` same shape; `429` after 5 failed attempts |
+| `POST /api/auth/refresh` | public | `refreshToken` | `200` same shape (new pair); `401` if invalid, expired, revoked or already used |
+| `POST /api/auth/logout` | bearer | — | `204`; all of the caller's access and refresh tokens stop working immediately |
+
+```bash
+# renew a session
+curl -s $API/auth/refresh -H "$H" -d "{\"refreshToken\":\"$REFRESH\"}"
+```
 
 ### Users (ADMIN)
 
@@ -80,6 +90,7 @@ docker compose logs notification-service | grep NOTIFICATION
 |---|---|---|
 | `POST /api/users` | `email, fullName, password, role (EMPLOYEE\|MANAGER\|ADMIN)` | `201` user |
 | `GET /api/users` | — | users of the caller's tenant |
+| `PATCH /api/users/{id}` | `role` and/or `active` | updated user. Takes effect on that user's next request (their existing token keeps working but with the new role; `active:false` kills all their tokens and blocks login). You can't change yourself (400). |
 
 ### Requests
 
